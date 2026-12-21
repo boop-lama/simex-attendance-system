@@ -3,7 +3,7 @@ import { workPolicyOn } from "@/lib/employee-work-policy";
 import { ImportBulkSelection, ImportIssues } from "./import-review-controls";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { ImportCounts, ImportFile, ImportStage, ImportTemplate } from "@/components/ui/import-file";
 import { duplicateImportKeys, importSelection, updateImportSelection } from "@/lib/import-review";
@@ -17,6 +17,13 @@ import {
   type HistoryStatus,
 } from "@/lib/payroll/history-selection";
 import { MAX_WORKBOOK_BYTES } from "@/lib/payroll/workbook";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { supabase } from "@/integrations/supabase/client";
 import { withPayroll } from "@/integrations/supabase/payroll-database";
@@ -58,6 +65,8 @@ type SavedHistory = EmployeeMatch & {
 type Estimate = Extract<Awaited<ReturnType<typeof runPayroll>>, { estimate: unknown }>["estimate"];
 const PAGE_SIZE = 15;
 const BATCH = 2000;
+type CheckRow = { key: string; row: HistoricalWorkbookRow };
+type CheckedRow = { input: string; result: HistoricalWorkbookCheck };
 
 async function historyRequest<T>(
   site: string,
@@ -185,12 +194,11 @@ function HistoryReview({
   const [drafts, setDrafts] = useState<HistoryDraft[]>([]);
   const [bulkDate, setBulkDate] = useState("");
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
-  const [backend, setBackend] = useState<Map<string, HistoricalWorkbookCheck>>(new Map());
-  const [checked, setChecked] = useState(false);
+  const [backend, setBackend] = useState<Map<string, CheckedRow>>(new Map());
   const [refreshRequested, setRefreshRequested] = useState(false);
   const [skip, setSkip] = useState(false);
   const [reviewed, setReviewed] = useState(false);
-  const [exceptionsConfirmed, setExceptionsConfirmed] = useState(false);
+  const [confirmedExceptions, setConfirmedExceptions] = useState<ReadonlySet<string>>(new Set());
   const [importMode, setImportMode] = useState<HistoricalImportMode>("use_hours");
   const [bulkException, setBulkException] = useState("");
   const [employee, setEmployee] = useState("");
@@ -200,6 +208,11 @@ function HistoryReview({
   const [page, setPage] = useState(0);
   const [filters, setFilters] = useState(EMPTY_HISTORY_FILTERS);
   const [editing, setEditing] = useState<HistoryDraft>();
+  const [editProblem, setEditProblem] = useState("");
+  const [editConfirmed, setEditConfirmed] = useState(false);
+  const editTrigger = useRef<HTMLButtonElement>(null);
+  const reviewHeading = useRef<HTMLHeadingElement>(null);
+  const validationVersion = useRef(0);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const active = useRef(false);
@@ -212,10 +225,10 @@ function HistoryReview({
     queryFn: () => historyRequest<SavedHistory[]>(site, month, "saved"),
   });
   const calendar = useCalendar(site, `${month}-01`, monthRange(month).to);
-  const rows = useMemo(
-    () =>
+  const readRows = useCallback(
+    (source: HistoryDraft[]) =>
       reviewAttendanceDrafts(
-        drafts,
+        source,
         roster.data ?? [],
         month,
         today,
@@ -223,94 +236,108 @@ function HistoryReview({
         (date) => rulesForDate(calendar.data?.versions ?? [], date).policy,
         (worker, date) => workPolicyOn(calendar.data?.workPolicies, worker, date),
       ),
-    [drafts, roster.data, month, today, importMode, calendar.data],
+    [roster.data, month, today, importMode, calendar.data],
   );
-  const workbookDuplicates = duplicateImportKeys(
-    rows.flatMap(({ person, draft }) => {
-      const date = historyDate(draft.date);
-      return person && date ? [`${person.id}:${date}`] : [];
-    }),
-  );
-  const counts = new Map<string, number>();
-  const references = new Map<string, Set<string>>();
-  for (const { draft, row } of rows) {
-    if (!row || excluded.has(draft.key)) continue;
-    const key = `${row.employeeId}:${row.date}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-    if (row.reference !== null) {
-      const refs = references.get(row.employeeId) ?? new Set<string>();
-      refs.add(row.reference);
-      references.set(row.employeeId, refs);
+  const rows = useMemo(() => readRows(drafts), [readRows, drafts]);
+  function evaluate(rows: ReturnType<typeof readRows>, confirmed: ReadonlySet<string>) {
+    const workbookDuplicates = duplicateImportKeys(
+      rows.flatMap(({ person, draft }) => {
+        const date = historyDate(draft.date);
+        return person && date ? [`${person.id}:${date}`] : [];
+      }),
+    );
+    const counts = new Map<string, number>();
+    const references = new Map<string, Set<string>>();
+    for (const { draft, row } of rows) {
+      if (!row || excluded.has(draft.key)) continue;
+      const key = `${row.employeeId}:${row.date}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (row.reference !== null) {
+        const refs = references.get(row.employeeId) ?? new Set<string>();
+        refs.add(row.reference);
+        references.set(row.employeeId, refs);
+      }
     }
-  }
-  const entries = rows.map((entry) => {
-    const { row, person, draft, issues } = entry;
-    const localProblem =
-      (calendar.isError
-        ? "Shift schedules could not be loaded. Reload the page."
-        : !calendar.data
-          ? "Loading shift schedules."
+    return rows.map((entry) => {
+      const { row, person, draft, issues } = entry;
+      const localProblem =
+        (calendar.isError
+          ? "Shift schedules could not be loaded. Reload the page."
+          : !calendar.data
+            ? "Loading shift schedules."
+            : "") ||
+        issues.join(" ") ||
+        (row?.exceptionReason && (!canApprove || !confirmed.has(draft.key))
+          ? "A payroll reviewer must confirm this policy exception before it can be checked."
           : "") ||
-      issues.join(" ") ||
-      (row?.exceptionReason && (!canApprove || !exceptionsConfirmed)
-        ? "A payroll reviewer must confirm this policy exception before it can be checked."
-        : "") ||
-      (!person
-        ? draft.code
-          ? "Employee ID did not match this site."
-          : "Name did not match one employee. Enter their employee ID."
-        : "") ||
-      (row && (counts.get(`${row.employeeId}:${row.date}`) ?? 0) > 1
-        ? "This employee and date appear more than once. Exclude or correct duplicates."
-        : "") ||
-      (row && (references.get(row.employeeId)?.size ?? 0) > 1
-        ? "Use one monthly payable amount for the employee."
-        : "") ||
-      "";
-    const date = historyDate(draft.date);
-    const serverIssue = backend.get(draft.key)?.issue ?? "";
-    const problem = localProblem || serverIssue;
-    const duplicate =
-      (!!person && !!date && workbookDuplicates.has(`${person.id}:${date}`)) ||
-      isSavedAttendanceDuplicate(serverIssue);
-    return {
-      ...entry,
-      key: draft.key,
-      date,
-      text: `${person?.name ?? ""} ${person?.code ?? ""} ${draft.name} ${draft.code} ${draft.date} ${date}`,
-      staffType: person?.staffType?.trim() ?? "",
-      shift: entry.shiftType ?? null,
-      unmatched: !person,
-      valid: !!row && !problem && (!duplicate || !excluded.has(draft.key)),
-      needsReview:
-        !!person &&
-        !!problem &&
-        !duplicate &&
-        (entry.breakSuggestion !== null ||
-          !!row?.exceptionReason ||
-          REVIEWABLE_HOURS.test(serverIssue) ||
-          entry.issues.some((issue) =>
-            /choose day shift or night shift|shift.*review|review.*shift/i.test(issue),
-          )),
-      duplicate,
-      problem,
-      row: row
-        ? {
-            ...row,
-            ...(row.exceptionReason && exceptionsConfirmed
-              ? { exceptionConfirmed: true as const }
-              : {}),
-          }
-        : null,
-      localProblem,
-    };
-  });
+        (!person
+          ? draft.code
+            ? "Employee ID did not match this site."
+            : "Name did not match one employee. Enter their employee ID."
+          : "") ||
+        (row && (counts.get(`${row.employeeId}:${row.date}`) ?? 0) > 1
+          ? "This employee and date appear more than once. Exclude or correct duplicates."
+          : "") ||
+        (row && (references.get(row.employeeId)?.size ?? 0) > 1
+          ? "Use one monthly payable amount for the employee."
+          : "") ||
+        "";
+      const date = historyDate(draft.date);
+      const payload =
+        row && canApprove && row.exceptionReason && confirmed.has(draft.key)
+          ? { ...row, exceptionConfirmed: true as const }
+          : row;
+      const previousCheck = backend.get(draft.key);
+      const serverCheck =
+        payload && previousCheck?.input === JSON.stringify(payload)
+          ? previousCheck.result
+          : undefined;
+      const serverIssue = serverCheck?.issue ?? "";
+      const problem = localProblem || serverIssue;
+      const duplicate =
+        (!!person && !!date && workbookDuplicates.has(`${person.id}:${date}`)) ||
+        isSavedAttendanceDuplicate(serverIssue);
+      return {
+        ...entry,
+        key: draft.key,
+        date,
+        text: `${person?.name ?? ""} ${person?.code ?? ""} ${draft.name} ${draft.code} ${draft.date} ${date}`,
+        staffType: person?.staffType?.trim() ?? "",
+        shift: entry.shiftType ?? null,
+        unmatched: !person,
+        valid: !!row && !problem && (!duplicate || !excluded.has(draft.key)),
+        needsReview:
+          !!person &&
+          !!problem &&
+          !duplicate &&
+          (entry.breakSuggestion !== null ||
+            !!row?.exceptionReason ||
+            REVIEWABLE_HOURS.test(serverIssue) ||
+            entry.issues.some((issue) =>
+              /choose day shift or night shift|shift.*review|review.*shift/i.test(issue),
+            )),
+        duplicate,
+        problem,
+        row: payload,
+        serverCheck,
+        localProblem,
+      };
+    });
+  }
+  const entries = evaluate(rows, confirmedExceptions);
+  const editingEntry = editing && entries.find(({ key }) => key === editing.key);
+  const exceptionsConfirmed = drafts
+    .filter((row) => row.exception)
+    .every(({ key }) => confirmedExceptions.has(key));
   const ready = entries.flatMap(({ draft, row, problem }) =>
     row && !problem && !excluded.has(draft.key) ? [{ key: draft.key, row }] : [],
   );
   const checkable = entries.flatMap(({ draft, row, localProblem }) =>
     row && !localProblem && !excluded.has(draft.key) ? [{ key: draft.key, row }] : [],
   );
+  const checked =
+    checkable.length > 0 &&
+    checkable.every(({ key, row }) => backend.get(key)?.input === JSON.stringify(row));
   const issues = entries.filter(({ draft, problem }) => problem && !excluded.has(draft.key)).length;
   const displayed = filterHistoryRows(entries, filters, search, excluded);
   const matching = new Set(displayed.map(({ key }) => key));
@@ -337,18 +364,16 @@ function HistoryReview({
   function changeSelection(next: Set<string>) {
     if (next.size === excluded.size && [...next].every((key) => excluded.has(key))) return;
     setExcluded(next);
-    // A fresh confirmation is required. Keep row-level results visible until rechecked.
-    setChecked(false);
-    setReviewed(false);
-    setEstimate(undefined);
+    invalidateReview();
     setMessage("");
   }
 
-  function invalidateReview(changed?: ReadonlySet<string>) {
-    setBackend((previous) =>
-      changed ? new Map([...previous].filter(([key]) => !changed.has(key))) : new Map(),
-    );
-    setChecked(false);
+  function invalidateReview(resetWorkbook = false) {
+    validationVersion.current++;
+    if (resetWorkbook) {
+      setBackend(new Map());
+      setConfirmedExceptions(new Set());
+    }
     setReviewed(false);
     setEstimate(undefined);
   }
@@ -378,7 +403,7 @@ function HistoryReview({
     setMapping(historyMapping(grid[found.header - 1] ?? []));
     setDrafts([]);
     setEditing(undefined);
-    invalidateReview();
+    invalidateReview(true);
   }
 
   function clearFile() {
@@ -390,7 +415,7 @@ function HistoryReview({
     setMessage("");
     setEditing(undefined);
     setSearch("");
-    invalidateReview();
+    invalidateReview(true);
   }
 
   async function choose(selected: File) {
@@ -431,46 +456,124 @@ function HistoryReview({
     if (!next.length)
       throw new Error("There are no attendance rows in that worksheet for this selection.");
     setDrafts(next);
-    setExceptionsConfirmed(false);
     setOutcome(null);
     setSearch("");
     setExcluded(new Set());
     setEditing(undefined);
     setPage(0);
     setFilters(EMPTY_HISTORY_FILTERS);
-    invalidateReview();
+    invalidateReview(true);
+  }
+
+  async function requestChecks(batch: CheckRow[]) {
+    const checks = await historyRequest<HistoricalWorkbookCheck[]>(
+      site,
+      month,
+      "check_excel",
+      batch.map(({ row }) => row),
+    );
+    if (
+      !Array.isArray(checks) ||
+      checks.length !== batch.length ||
+      checks.some(
+        (check) =>
+          !check ||
+          !(
+            (typeof check.issue === "string" && check.issue.trim()) ||
+            (check.issue === null && check.hours)
+          ),
+      )
+    )
+      throw new Error("The server did not return complete row validation. Check again.");
+    return new Map(
+      batch.map(({ key, row }, i): [string, CheckedRow] => [
+        key,
+        { input: JSON.stringify(row), result: checks[i]! },
+      ]),
+    );
   }
 
   async function check() {
-    const results = new Map(backend);
+    setReviewed(false);
+    const version = validationVersion.current;
+    const results = new Map<string, CheckedRow>();
     for (let index = 0; index < checkable.length; index += BATCH) {
       const batch = checkable.slice(index, index + BATCH);
       setProgress(`Checking records ${index + 1}–${index + batch.length} of ${checkable.length}…`);
-      const checks = await historyRequest<HistoricalWorkbookCheck[]>(
-        site,
-        month,
-        "check_excel",
-        batch.map(({ row }) => row),
-      );
-      if (
-        checks.length !== batch.length ||
-        checks.some((check) => !check || typeof check !== "object")
-      )
-        throw new Error("Historical attendance is awaiting its database migration.");
-      for (const [i, record] of batch.entries()) results.set(record.key, checks[i]!);
+      const checks = await requestChecks(batch);
+      if (version !== validationVersion.current) return;
+      for (const [key, check] of checks) results.set(key, check);
     }
-    setBackend(results);
-    setChecked(true);
+    setBackend((previous) => new Map([...previous, ...results]));
     setReviewed(false);
     const failed = entries.filter(
       ({ draft, localProblem }) =>
-        !excluded.has(draft.key) && (localProblem || results.get(draft.key)?.issue),
+        !excluded.has(draft.key) && (localProblem || results.get(draft.key)?.result.issue),
     ).length;
     setMessage(
       failed
         ? `${failed} rows need review before saving.`
         : "The selected rows passed the database checks.",
     );
+  }
+
+  function updateEdit(next: HistoryDraft) {
+    setEditing(next);
+    setEditProblem("");
+    setEditConfirmed(false);
+  }
+
+  async function saveEdit() {
+    if (!editing || active.current) return;
+    setEditProblem("");
+    const next = drafts.map((draft) => (draft.key === editing.key ? editing : draft));
+    const confirmed = new Set(confirmedExceptions);
+    confirmed.delete(editing.key);
+    if (editConfirmed && editing.exception && canApprove) confirmed.add(editing.key);
+    const updated = evaluate(readRows(next), confirmed);
+    const candidate = updated.find(({ key }) => key === editing.key);
+    if (!candidate?.row || candidate.localProblem) {
+      setEditProblem(candidate?.localProblem || "Check the employee and attendance values.");
+      return;
+    }
+    const editedRow = { key: candidate.key, row: candidate.row };
+    const version = validationVersion.current;
+    await perform(async () => {
+      try {
+        const result = await requestChecks([editedRow]);
+        if (version !== validationVersion.current) return;
+        const issue = result.get(candidate.key)?.result.issue;
+        if (issue) {
+          setEditProblem(issue);
+          return;
+        }
+        // Duplicate and comparison-total checks depend on the selected workbook rows.
+        // Recheck peers that became eligible after a conflict was corrected.
+        const previous = new Map(entries.map((entry) => [entry.key, entry]));
+        const dependents = updated.flatMap(({ key, row, localProblem }) =>
+          key !== candidate.key &&
+          row &&
+          !localProblem &&
+          !excluded.has(key) &&
+          previous.get(key)?.localProblem &&
+          !previous.get(key)?.serverCheck
+            ? [{ key, row }]
+            : [],
+        );
+        for (let index = 0; index < dependents.length; index += BATCH) {
+          const checks = await requestChecks(dependents.slice(index, index + BATCH));
+          if (version !== validationVersion.current) return;
+          for (const [key, check] of checks) result.set(key, check);
+        }
+        setDrafts(next);
+        setConfirmedExceptions(confirmed);
+        setBackend((old) => new Map([...old, ...result]));
+        invalidateReview();
+        setEditing(undefined);
+      } catch (error) {
+        setEditProblem(error instanceof Error ? error.message : "Could not check the edited row.");
+      }
+    });
   }
 
   const refreshValidation = useEffectEvent(() => {
@@ -485,6 +588,7 @@ function HistoryReview({
   }, [refreshRequested, busy]);
 
   async function save() {
+    if (blockers) return;
     let savedCount = 0;
     const savedKeys = new Set<string>();
     try {
@@ -510,6 +614,12 @@ function HistoryReview({
         failed: ready.length - savedCount,
       });
       setDrafts((before) => before.filter(({ key }) => !savedKeys.has(key)));
+      setBackend(
+        (previous) =>
+          new Map(
+            [...previous].filter(([key, check]) => !savedKeys.has(key) && !!check.result.issue),
+          ),
+      );
       invalidateReview();
       const detail = error instanceof Error ? error.message : "Check the selection and try again.";
       throw new Error(
@@ -529,7 +639,7 @@ function HistoryReview({
     setEstimate(undefined);
     const upload = testUpload
       ? ready.flatMap(({ key, row }) => {
-          const hours = backend.get(key)?.hours;
+          const hours = backend.get(key)?.result.hours;
           return row.employeeId === picked && hours ? [{ ...row, ...hours }] : [];
         })
       : [];
@@ -753,7 +863,9 @@ function HistoryReview({
       )}
       {!!drafts.length && (
         <section className="grid gap-3 rounded-lg border bg-card p-3">
-          <h2 className="font-semibold">Review attendance</h2>
+          <h2 ref={reviewHeading} tabIndex={-1} className="font-semibold">
+            Review attendance
+          </h2>
           <ImportCounts
             items={[
               ["Total", entries.length, statusAction("all")],
@@ -792,8 +904,9 @@ function HistoryReview({
               disabled={busy || !!editing}
               onChange={(e) => {
                 setImportMode(e.target.value === "calculate" ? "calculate" : "use_hours");
-                setExceptionsConfirmed(false);
+                setConfirmedExceptions(new Set());
                 invalidateReview();
+                setRefreshRequested(true);
               }}
             >
               <option value="calculate">Calculate from shift times</option>
@@ -840,7 +953,7 @@ function HistoryReview({
                             values.has(row.key) ? { ...row, breaks: values.get(row.key)! } : row,
                           ),
                         );
-                        invalidateReview(new Set(values.keys()));
+                        invalidateReview();
                         setRefreshRequested(true);
                       }}
                     >
@@ -885,8 +998,8 @@ function HistoryReview({
                             keys.has(row.key) ? { ...row, exception: bulkException.trim() } : row,
                           ),
                         );
-                        invalidateReview(keys);
-                        setExceptionsConfirmed(true);
+                        invalidateReview();
+                        setConfirmedExceptions((previous) => new Set([...previous, ...keys]));
                         setRefreshRequested(true);
                       }}
                     >
@@ -1027,6 +1140,7 @@ function HistoryReview({
                     before.map((row) => (row.date ? row : { ...row, date: bulkDate })),
                   );
                   invalidateReview();
+                  setRefreshRequested(true);
                 }}
               >
                 Fill blank dates
@@ -1034,66 +1148,112 @@ function HistoryReview({
             </div>
           )}
           {editing && (
-            <form
-              className="grid gap-2 rounded-md border p-3 sm:grid-cols-2"
-              onSubmit={(event) => {
-                event.preventDefault();
-                setDrafts((before) =>
-                  before.map((row) => (row.key === editing.key ? editing : row)),
-                );
-                setEditing(undefined);
-                setExceptionsConfirmed(false);
-                invalidateReview();
+            <Dialog
+              open
+              onOpenChange={(open) => {
+                if (!open && !active.current) setEditing(undefined);
               }}
             >
-              <p className="font-medium sm:col-span-2">Edit worksheet row {editing.line}</p>
-              {(Object.keys(HISTORY_FIELDS) as (keyof HistoryMapping)[]).map((key) => (
-                <label className="grid gap-1 text-sm" key={key}>
-                  {HISTORY_FIELDS[key]}
-                  {key === "shift" ? (
-                    <select
-                      className={inputClass}
-                      value={editing.shift}
-                      onChange={(event) => setEditing({ ...editing, shift: event.target.value })}
-                    >
-                      <option value="">Detect from times or remarks</option>
-                      {editing.shift && !["day", "night"].includes(editing.shift) && (
-                        <option value={editing.shift}>{editing.shift}</option>
-                      )}
-                      <option value="day">Day Shift</option>
-                      <option value="night">Night Shift</option>
-                    </select>
-                  ) : key === "status" ? (
-                    <select
-                      className={inputClass}
-                      value={editing.status}
-                      onChange={(event) => setEditing({ ...editing, status: event.target.value })}
-                    >
-                      <option value="">Use the recorded hours</option>
-                      {!HISTORICAL_STATUSES.some((status) => status === editing.status) &&
-                        editing.status && <option value={editing.status}>{editing.status}</option>}
-                      {HISTORICAL_STATUSES.map((status) => (
-                        <option key={status} value={status}>
-                          {STATUS_TEXT[status]}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <input
-                      className={inputClass}
-                      value={editing[key]}
-                      onChange={(event) => setEditing({ ...editing, [key]: event.target.value })}
-                    />
-                  )}
-                </label>
-              ))}
-              <div className="flex flex-wrap gap-2 sm:col-span-2">
-                <Button type="submit">Save row edits</Button>
-                <Button type="button" variant="outline" onClick={() => setEditing(undefined)}>
-                  Cancel edit
-                </Button>
-              </div>
-            </form>
+              <DialogContent
+                className="sm:max-w-2xl"
+                onCloseAutoFocus={(event) => {
+                  event.preventDefault();
+                  const trigger = editTrigger.current;
+                  (trigger?.isConnected ? trigger : reviewHeading.current)?.focus({
+                    preventScroll: true,
+                  });
+                }}
+              >
+                <DialogHeader>
+                  <DialogTitle>Edit worksheet row {editing.line}</DialogTitle>
+                  <DialogDescription>
+                    {editing.name || editingEntry?.person?.name || "Unknown employee"} ·{" "}
+                    {editing.code || editingEntry?.person?.code || "ID missing"}
+                    {" · "}
+                    {editing.date || "Date missing"} ·{" "}
+                    {editing.shift || editingEntry?.shift || "Shift not assigned"}
+                  </DialogDescription>
+                </DialogHeader>
+                {(editProblem || editingEntry?.problem) && (
+                  <p role="alert" className="rounded-md border p-2 text-sm text-destructive">
+                    {editProblem || editingEntry?.problem}
+                  </p>
+                )}
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void saveEdit();
+                  }}
+                >
+                  <fieldset disabled={busy} className="grid min-w-0 gap-2 sm:grid-cols-2">
+                    {(Object.keys(HISTORY_FIELDS) as (keyof HistoryMapping)[]).map((key) => (
+                      <label className="grid gap-1 text-sm" key={key}>
+                        {HISTORY_FIELDS[key]}
+                        {key === "shift" ? (
+                          <select
+                            className={inputClass}
+                            value={editing.shift}
+                            onChange={(event) =>
+                              updateEdit({ ...editing, shift: event.target.value })
+                            }
+                          >
+                            <option value="">Detect from times or remarks</option>
+                            {editing.shift && !["day", "night"].includes(editing.shift) && (
+                              <option value={editing.shift}>{editing.shift}</option>
+                            )}
+                            <option value="day">Day Shift</option>
+                            <option value="night">Night Shift</option>
+                          </select>
+                        ) : key === "status" ? (
+                          <select
+                            className={inputClass}
+                            value={editing.status}
+                            onChange={(event) =>
+                              updateEdit({ ...editing, status: event.target.value })
+                            }
+                          >
+                            <option value="">Use the recorded hours</option>
+                            {!HISTORICAL_STATUSES.some((status) => status === editing.status) &&
+                              editing.status && (
+                                <option value={editing.status}>{editing.status}</option>
+                              )}
+                            {HISTORICAL_STATUSES.map((status) => (
+                              <option key={status} value={status}>
+                                {STATUS_TEXT[status]}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            className={inputClass}
+                            value={editing[key]}
+                            onChange={(event) =>
+                              updateEdit({ ...editing, [key]: event.target.value })
+                            }
+                          />
+                        )}
+                      </label>
+                    ))}
+                    {canApprove && editing.exception.trim() && (
+                      <label className="flex min-h-11 items-center gap-2 text-sm sm:col-span-2">
+                        <input
+                          type="checkbox"
+                          checked={editConfirmed}
+                          onChange={(event) => setEditConfirmed(event.target.checked)}
+                        />
+                        Confirm this policy exception and its audit reason
+                      </label>
+                    )}
+                    <div className="flex flex-wrap gap-2 sm:col-span-2">
+                      <Button type="submit">{busy ? "Checking…" : "Save Changes"}</Button>
+                      <Button type="button" variant="outline" onClick={() => setEditing(undefined)}>
+                        Cancel
+                      </Button>
+                    </div>
+                  </fieldset>
+                </form>
+              </DialogContent>
+            </Dialog>
           )}
           <ul className="divide-y rounded-md border">
             {displayed
@@ -1186,7 +1346,16 @@ function HistoryReview({
                         />{" "}
                         Include row
                       </label>
-                      <Button variant="outline" disabled={busy} onClick={() => setEditing(draft)}>
+                      <Button
+                        variant="outline"
+                        disabled={busy}
+                        onClick={(event) => {
+                          editTrigger.current = event.currentTarget;
+                          setEditProblem("");
+                          setEditConfirmed(confirmedExceptions.has(draft.key));
+                          setEditing(draft);
+                        }}
+                      >
                         Edit row
                       </Button>
                     </div>
@@ -1239,10 +1408,14 @@ function HistoryReview({
                   type="checkbox"
                   checked={exceptionsConfirmed}
                   onChange={(event) => {
-                    setExceptionsConfirmed(event.target.checked);
-                    invalidateReview(
-                      new Set(drafts.filter((row) => row.exception).map((row) => row.key)),
+                    setConfirmedExceptions(
+                      new Set(
+                        event.target.checked
+                          ? drafts.filter((row) => row.exception).map((row) => row.key)
+                          : [],
+                      ),
                     );
+                    invalidateReview();
                     if (event.target.checked) setRefreshRequested(true);
                   }}
                 />

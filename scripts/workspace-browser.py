@@ -172,6 +172,10 @@ def setup(context, role="developer", detailed_profile=False, scope=None):
             if action == "check_excel":
                 data = [{"issue": None, "hours": {key: row[key] for key in
                     ("regularMinutes", "additionalMinutes", "overtimeMinutes")}} for row in payload["p_rows"]]
+                if scope.get("history_edit_errors"):
+                    for check, row in zip(data, payload["p_rows"]):
+                        if row.get("remarks", "").startswith("Blocked"):
+                            check.update(issue=f"Server error: {row['remarks']}", hours=None)
             if action == "manual_save":
                 data = {"saved": len(payload["p_rows"])}
             if action in ("manual_check", "manual_save") and "manual_calls" in scope:
@@ -471,8 +475,8 @@ def check_import_screens(browser):
         if test_actions:
             row = page.locator("li").filter(has_text="NO-MATCH")
             row.get_by_role("button", name="Edit row").click()
-            page.get_by_label("Employee ID", exact=True).last.fill("S-122")
-            page.get_by_role("button", name="Save row edits").click()
+            page.get_by_role("dialog").get_by_label("Employee ID", exact=True).fill("S-122")
+            page.get_by_role("dialog").get_by_role("button", name="Save Changes").click()
             page.get_by_role("checkbox", name="Skip invalid, duplicate and unmatched rows").check()
             page.get_by_role("button", name="Check selected rows").click()
             page.get_by_role("checkbox", name="I reviewed the historical hours and employee matches").check()
@@ -849,6 +853,86 @@ def check_import_selection(browser):
         context.close()
         print(f"{width}px: filters, counters, cross-page selection and duplicate exclusion passed", flush=True)
 
+def check_history_editing(browser):
+    book = Workbook()
+    book.active.append(["Employee ID", "Work Date", "Shift Type", "Regular Hours", "Attendance Status", "Remarks"])
+    for code, day, remarks in [
+        ("S-120", "2025-12-12", "Blocked A"),
+        ("S-121", "2025-12-12", "Blocked B"),
+        ("S-122", "2025-12-12", "Valid C"),
+        ("S-122", "2025-12-13", "Valid C"),
+        ("S-120", "2025-12-14", "Exclude this row"),
+    ]:
+        book.active.append([code, day, "Day Shift", 8, "present", remarks])
+    content = BytesIO()
+    book.save(content)
+    for width in (390, 1440):
+        context = browser.new_context(viewport={"width": width, "height": 900})
+        calls = []
+        setup(context, scope={"history_edit_errors": True, "import_calls": calls})
+        page = context.new_page()
+        page.goto(local + "/site-office/salary?history=true", wait_until="domcontentloaded")
+        expect(page.get_by_role("button", name="Browse files")).to_be_enabled(timeout=25000)
+        page.get_by_label("Month and year").fill("2025-12")
+        page.locator('input[type=file][aria-label="Historical attendance workbook"]').set_input_files(
+            {"name": "edits.xlsx", "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+             "buffer": content.getvalue()}
+        )
+        page.get_by_role("button", name="Prepare attendance preview").click()
+        page.get_by_role("button", name="Check selected rows").click()
+        expect(page.get_by_role("button", name="Invalid: 2")).to_be_visible()
+        page.locator("li").filter(has_text="Synthetic Worker A").filter(has_text="2025-12-14").get_by_role("checkbox", name="Include row").uncheck()
+        page.get_by_label("Search records").fill("Synthetic Worker")
+        page.get_by_label("Validation status").select_option("invalid")
+        a = page.locator("li").filter(has_text="Synthetic Worker A").get_by_role("button", name="Edit row")
+        a.click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog.get_by_role("alert")).to_contain_text("Server error: Blocked A")
+        dialog.get_by_role("textbox", name="Remarks", exact=True).fill("Blocked A revised")
+        dialog.get_by_role("button", name="Save Changes").click()
+        expect(dialog.get_by_role("alert")).to_have_text("Server error: Blocked A revised")
+        expect(dialog.get_by_role("textbox", name="Remarks", exact=True)).to_have_value("Blocked A revised")
+        dialog.get_by_role("textbox", name="Remarks", exact=True).fill("Corrected A")
+        dialog.get_by_label("Policy Exception Reason", exact=True).fill("Payroll reviewer confirmed this row")
+        dialog.get_by_role("checkbox", name="Confirm this policy exception").check()
+        dialog.get_by_role("button", name="Save Changes").click()
+        expect(dialog).to_be_hidden()
+        expect(page.get_by_role("button", name="Invalid: 1")).to_be_visible()
+        expect(page.locator("li").filter(has_text="Synthetic Worker B")).to_contain_text("Server error: Blocked B")
+        expect(page.get_by_label("Validation status")).to_have_value("invalid")
+        expect(page.get_by_label("Search records")).to_have_value("Synthetic Worker")
+        expect(page.get_by_text("5 total · 4 selected · 3 valid selected · 1 excluded")).to_be_visible()
+        expect(page.get_by_role("button", name="Import 3 attendance records")).to_be_disabled()
+        page.locator("li").filter(has_text="Synthetic Worker B").get_by_role("button", name="Edit row").click()
+        dialog.get_by_role("textbox", name="Remarks", exact=True).fill("Corrected B")
+        dialog.get_by_role("button", name="Save Changes").click()
+        expect(dialog).to_be_hidden()
+        expect(page.get_by_role("button", name="Invalid: 0")).to_be_visible()
+        page.get_by_label("Validation status").select_option("all")
+        expect(page.locator("li").filter(has_text="2025-12-14").get_by_role("checkbox", name="Include row")).not_to_be_checked()
+        last = page.locator("li").filter(has_text="Synthetic Worker C").filter(has_text="2025-12-13")
+        trigger = last.get_by_role("button", name="Edit row")
+        trigger.click()
+        dialog.get_by_label("Work Date").fill("2025-12-12")
+        dialog.get_by_role("button", name="Save Changes").click()
+        expect(dialog.get_by_role("alert")).to_contain_text("appear more than once")
+        expect(dialog.get_by_label("Work Date")).to_have_value("2025-12-12")
+        assert_fits(page, "historical attendance editor", width)
+        dialog.get_by_role("button", name="Cancel", exact=True).click()
+        expect(trigger).to_be_focused()
+        page.get_by_role("checkbox", name="I reviewed the historical hours and employee matches").check()
+        page.get_by_role("button", name="Import 4 attendance records").click()
+        expect(page.get_by_role("heading", name="Import results")).to_be_visible()
+        imported = calls[0][1]["p_rows"]
+        assert len(imported) == 4 and len({(row["employeeId"], row["date"]) for row in imported}) == 4
+        assert {"Corrected A", "Corrected B"} <= {row["remarks"] for row in imported}
+        exception = next(row for row in imported if row["remarks"] == "Corrected A")
+        assert exception["exceptionConfirmed"] is True
+        assert exception["exceptionReason"] == "Payroll reviewer confirmed this row"
+        context.close()
+        print(f"{width}px: row edits preserve unrelated backend errors, filters, corrections and duplicate protection", flush=True)
+
+
 with sync_playwright() as play:
     browser = play.chromium.launch(executable_path=os.environ.get("SIMEX_PAYROLL_CHROMIUM","/tmp/chromium"),
                                     args=["--no-sandbox","--disable-dev-shm-usage","--no-proxy-server"])
@@ -859,6 +943,10 @@ with sync_playwright() as play:
         raise SystemExit(0)
     if os.environ.get("SIMEX_MANUAL_PERMISSIONS_ONLY") == "1":
         check_manual_permissions(browser)
+        browser.close()
+        raise SystemExit(0)
+    if os.environ.get("SIMEX_HISTORY_EDIT_ONLY") == "1":
+        check_history_editing(browser)
         browser.close()
         raise SystemExit(0)
     if os.environ.get("SIMEX_IMPORT_SELECTION_ONLY") == "1":
